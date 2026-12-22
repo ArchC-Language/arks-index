@@ -1,0 +1,27 @@
+# Contrôle des PR de arks-index (voir README.md).
+# Déclencheur `pull_request` : aucun secret, jeton en lecture seule.
+name: check cards
+on:
+  pull_request:
+    paths: ["arks/**"]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - name: head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          persist-credentials: false
+      - name: check
+        # Le script est celui de la BASE : une PR ne change pas son juge.
+        run: python3 -I base/tools/check_cards.py --base base --head head --fetch
