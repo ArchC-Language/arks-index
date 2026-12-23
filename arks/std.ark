@@ -1,0 +1,4 @@
+name "std";
+git "https://github.com/ArchC-Language/Genesis-std.git";
+
+version 0.1.0 commit "0f70cf9591d8d22bc5801a563cfca2eafdd99763";

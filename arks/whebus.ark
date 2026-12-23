@@ -1,0 +1,4 @@
+name "whebus";
+git "https://github.com/ArchC-Language/Whebus.git";
+
+version 0.9.0 commit "beed557e82a1519d52acd6fbc77ec548a9307533";
