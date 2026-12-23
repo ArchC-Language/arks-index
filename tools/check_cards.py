@@ -12,7 +12,9 @@ Usage :
   check_cards.py --format FICHE…              # le format seul (le test de parité)
   check_cards.py --base ANCIEN --head NOUVEAU  # une PR : format, nom de fichier,
                                                # adresse https, versions publiées intactes
-  check_cards.py … --fetch                     # en plus : commit rapporté, sha256 recalculé
+  check_cards.py … --fetch                     # en plus, chaque fiche touchée : le commit de
+                                               # CHAQUE version, publiée ou neuve, à l'adresse
+  check_cards.py … --every                     # pareil, toutes les fiches (le contrôle régulier)
                                                # (réseau ; jamais dans un test)
 
 Code de sortie : 0 si tout est accepté, 1 sinon (chaque refus sur sa ligne).
@@ -20,7 +22,6 @@ Aucune valeur d'une fiche ne passe par un shell ; une adresse qui commence
 par `-` est refusée avant tout usage, et `--` précède toute adresse.
 """
 
-import hashlib
 import os
 import re
 import shutil
@@ -155,8 +156,15 @@ def hex_of(w, sizes):
 
 
 def read_card(text):
-    """La fiche lue : {name, git, releases: [{version, key, commit, sha256, retired, line}]}."""
+    """La fiche lue : {name, git, releases: [{version, key, commit, retired, line}]}."""
     t, at = lex(text), [0]
+
+    def fault(token, why):
+        # archc calcule l'empreinte d'un ark : `sha256` n'a de place nulle
+        # part dans une fiche, et sa cause est la même partout.
+        if token[:2] == ("word", "sha256"):
+            why = "the fingerprint of an ark is computed by archc and written in `arks.lock` only"
+        return Fault(f"line {token[2]}: {why}")
 
     def peek():
         return t[at[0]]
@@ -164,7 +172,7 @@ def read_card(text):
     def take(kind, what):
         k = peek()
         if k[0] != kind:
-            raise Fault(f"line {k[2]}: {what} is expected")
+            raise fault(k, f"{what} is expected")
         at[0] += 1
         return k[1]
 
@@ -186,18 +194,16 @@ def read_card(text):
             end()
             continue
         if not (kind == "word" and word == "version"):
-            raise Fault(f"line {line}: a statement of an index card is `name`, `git` or `version`")
+            raise fault(peek(), "a statement of an index card is `name`, `git` or `version`")
         at[0] += 1
         v = take("num", "MAJOR.MINOR.PATCH after `version`")
         rel = {"version": v, "key": version_key(v), "line": line, "retired": None}
-        for field, sizes in (("commit", (40, 64)), ("sha256", (64,))):
-            if peek()[:2] != ("word", field):
-                raise Fault(f"line {line}: a released version states its `{field}`")
-            at[0] += 1
-            value = take("str", f"the string of `{field}`")
-            if not hex_of(value, sizes):
-                raise Fault(f"line {line}: `{field}` is written in lowercase hexadecimal digits")
-            rel[field] = value
+        if peek()[:2] != ("word", "commit"):
+            raise fault(peek(), "a released version states its `commit`")
+        at[0] += 1
+        rel["commit"] = take("str", "the string of `commit`")
+        if not hex_of(rel["commit"], (40, 64)):
+            raise Fault(f"line {line}: a commit is written as 40 or 64 lowercase hexadecimal digits")
         if peek()[:2] == ("word", "retired"):
             at[0] += 1
             rel["retired"] = take("str", "the reason of `retired`")
@@ -241,36 +247,17 @@ def check_policy(rel_path, card, old):
         n = now.get(r["key"])
         if n is None:
             raise Fault(f"the published version {r['version']} is removed")
-        if (n["commit"], n["sha256"]) != (r["commit"], r["sha256"]):
-            raise Fault(f"the published version {r['version']} changes its commit or sha256")
+        if n["commit"] != r["commit"]:
+            raise Fault(f"the published version {r['version']} changes its commit")
         if r["retired"] is not None and n["retired"] is None:
             raise Fault(f"the retired version {r['version']} is published again")
+        if r["retired"] is not None and n["retired"] != r["retired"]:
+            raise Fault(f"the retired version {r['version']} changes its reason")
 
 
 # --------------------------------------------------------------------------
-# --fetch : le commit rapporté, l'empreinte recalculée (miroir de
-# Packages::Tree::fingerprint).
+# --fetch : chaque version est installable de l'adresse de la fiche.
 # --------------------------------------------------------------------------
-
-def fingerprint(root):
-    entries = []
-    for d, dirs, files in os.walk(root, followlinks=False):
-        for n in files + [x for x in dirs if os.path.islink(os.path.join(d, x))]:
-            p = os.path.join(d, n)
-            entries.append((os.path.relpath(p, root).replace(os.sep, "/"), p))
-    h = hashlib.sha256()
-    for rel, p in sorted(entries, key=lambda e: e[0].encode()):
-        if os.path.islink(p):
-            h.update(b"l " + rel.encode() + b"\0" + os.readlink(p).encode() + b"\0")
-        elif os.path.isfile(p):
-            with open(p, "rb") as f:
-                data = f.read()
-            digest = hashlib.sha256(data).hexdigest().encode()
-            h.update(b"f " + rel.encode() + b"\0" + str(len(data)).encode() + b"\0" + digest + b"\0")
-        else:
-            raise Fault(f"`{rel}` is not a regular file nor a link")
-    return h.hexdigest()
-
 
 GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
            "HOME": tempfile.gettempdir(), "PATH": os.environ.get("PATH", "")}
@@ -283,23 +270,39 @@ def git(*args, cwd=None):
     if r.returncode != 0:
         raise Fault("git failed: " + r.stderr.decode("utf-8", "replace").strip().splitlines()[-1:][0]
                     if r.stderr.strip() else "git failed")
+    return r.stdout.decode("utf-8", "replace").strip()
 
 
-def check_fetch(card, fresh):
-    for r in fresh:
-        work = tempfile.mkdtemp(prefix="arks-index-")
+def check_commits(repo, card):
+    """Chaque version de la fiche, publiée ou neuve, est installable de ce dépôt, comme archc en juge.
+
+    `repo` est un clone : il ne porte que ce que les branches et les tags du dépôt atteignent.
+    Un commit d'une bifurcation, que l'hébergeur sert aussi à l'adresse d'origine, n'y est pas ;
+    ni un commit réécrit et abandonné. archc installe d'un tel clone et refuse pareil.
+    """
+    for r in card["releases"]:
         try:
-            repo = os.path.join(work, "repo")
-            git("init", "--quiet", repo)
-            git("fetch", "--quiet", "--depth", "1", "--no-recurse-submodules", "--", card["git"], r["commit"],
-                cwd=repo)
-            git("-c", "advice.detachedHead=false", "checkout", "--quiet", "FETCH_HEAD", cwd=repo)
-            shutil.rmtree(os.path.join(repo, ".git"))
-            got = fingerprint(repo)
-            if got != r["sha256"]:
-                raise Fault(f"version {r['version']}: the content of the commit has the sha256 {got}")
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
+            # git lit aussi un tag nommé par des chiffres : le commit trouvé est le commit écrit,
+            # et une branche ou un tag l'atteint encore.
+            kept = (git("rev-parse", "--verify", "--quiet", "--end-of-options", r["commit"] + "^{commit}", cwd=repo)
+                    == r["commit"] and git("for-each-ref", "--count=1", "--contains", r["commit"], cwd=repo) != "")
+        except Fault:
+            kept = False
+        if not kept:
+            raise Fault(f"version {r['version']}: the repository has no commit `{r['commit']}`")
+        # Le même refus qu'archc (`ark-submodules`) : l'ark arriverait incomplet.
+        if git("ls-tree", "--name-only", r["commit"], "--", ".gitmodules", cwd=repo):
+            raise Fault(f"version {r['version']}: it declares git submodules in `.gitmodules`, which are never fetched")
+
+
+def check_fetch(card):
+    work = tempfile.mkdtemp(prefix="arks-index-")
+    try:
+        repo = os.path.join(work, "repo")
+        git("clone", "--quiet", "--bare", "--no-recurse-submodules", "--", card["git"], repo)
+        check_commits(repo, card)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------
@@ -322,8 +325,9 @@ def main(argv):
                 bad += 1
                 print(f"{p}: refused: {e}")
         return 1 if bad else 0
-    fetch = "--fetch" in argv
-    args = [a for a in argv if a != "--fetch"]
+    every = "--every" in argv
+    fetch = "--fetch" in argv or every
+    args = [a for a in argv if a not in ("--fetch", "--every")]
     if len(args) != 4 or args[0] != "--base" or args[2] != "--head":
         print(__doc__)
         return 2
@@ -337,9 +341,8 @@ def main(argv):
             card = load(path)
             old = load(old_cards[rel]) if rel in old_cards else None
             check_policy(rel, card, old)
-            if fetch:
-                known = {r["key"] for r in (old["releases"] if old else [])}
-                check_fetch(card, [r for r in card["releases"] if r["key"] not in known])
+            if fetch and (every or card != old):
+                check_fetch(card)
             print(f"{rel}: accepted")
         except (Fault, OSError, subprocess.TimeoutExpired) as e:
             bad += 1
