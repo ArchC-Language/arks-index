@@ -1,0 +1,4 @@
+name "vvenus";
+git "https://github.com/ArchC-Language/VVenus.git";
+
+version 0.1.0 commit "13cd567d15fad65214acabd049c00f7662a03545";
